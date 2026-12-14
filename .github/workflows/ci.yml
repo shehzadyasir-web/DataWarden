@@ -80,11 +80,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U dlp" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      DLP_DATABASE_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
-      DLP_ENV: production
-      DLP_DEV_MODE: "0"
-      DLP_PYTEST_STATIC_TOKENS: "1"
-      DLP_OCR: "1"
+      DLP_TEST_PG_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
     steps:
       - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
@@ -99,6 +95,11 @@ jobs:
         run: pip install -r requirements-lock.txt -r requirements-prod.txt -r requirements.txt
       - name: Production readiness (gunicorn + mixed load)
         env:
+          DLP_DATABASE_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
+          DLP_PG_ADMIN_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/postgres
+          DLP_ENV: production
+          DLP_DEV_MODE: "0"
+          DLP_OCR: "1"
           DLP_CI_PG_RESTART_CMD: >-
             docker ps -q --filter ancestor=postgres:16 --filter publish=55432 | head -1 | xargs -r docker restart
         run: bash scripts/production_readiness_ci.sh
