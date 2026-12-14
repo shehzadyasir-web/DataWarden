@@ -5,8 +5,20 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 PG_PORT="${DLP_CI_PG_PORT:-55432}"
-export DLP_PG_ADMIN_URL="${DLP_PG_ADMIN_URL:-postgresql://dlp:dlp-dev-pass@127.0.0.1:${PG_PORT}/postgres}"
 export DLP_DATABASE_URL="${DLP_DATABASE_URL:-postgresql://dlp:dlp-dev-pass@127.0.0.1:${PG_PORT}/dlp_prod_ci}"
+if [[ -z "${DLP_PG_ADMIN_URL:-}" ]]; then
+  export DLP_PG_ADMIN_URL="$(
+    DLP_DATABASE_URL="$DLP_DATABASE_URL" python3 <<'PY'
+import os
+from urllib.parse import urlparse, urlunparse
+
+u = urlparse(os.environ["DLP_DATABASE_URL"])
+print(urlunparse(u._replace(path="/postgres")))
+PY
+  )"
+else
+  export DLP_PG_ADMIN_URL
+fi
 python3 <<PY
 import os
 import psycopg
