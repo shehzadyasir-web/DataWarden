@@ -18,6 +18,13 @@ from .transports import RateLimiter, deliver_batch
 
 log = logging.getLogger("dlp.siem")
 
+# A destination is healthy while its oldest undelivered event is younger than this (seconds): a steady audit
+# stream always has a few events in flight, so "queue depth == 0" would flap; an old backlog is a real problem.
+DEFAULT_MAX_BACKLOG_S = 30.0
+# last_success_at is stored truncated to whole seconds and a report's "now" is sampled when the report starts, so a
+# delivery that finished a moment after that instant is not "in the future": tolerate a few seconds of skew.
+CLOCK_SKEW_S = 5.0
+
 _ACTIVE: list["SiemForwarder"] = []
 _ACTIVE_LOCK = threading.Lock()
 
@@ -46,6 +53,10 @@ class SiemForwarder:
         self._hostname = socket.gethostname()
         self.stats = {"queued": 0, "sent": 0, "failed": 0}
         self._last_probe = 0.0
+        try:
+            self.max_backlog_s = float(self.env.get("DLP_SIEM_HEALTH_MAX_BACKLOG_S") or DEFAULT_MAX_BACKLOG_S)
+        except (TypeError, ValueError):
+            self.max_backlog_s = DEFAULT_MAX_BACKLOG_S
         self._bootstrap_env_destinations()
         self.reload()
         with _ACTIVE_LOCK:
@@ -140,15 +151,16 @@ class SiemForwarder:
 
         err = _parse(stats.get("last_error_at"))
         ok = _parse(stats.get("last_success_at"))
-        qd = outbox.depth(self.db, dest_id) if dest_id else outbox.depth(self.db)
         if err and (ok is None or err >= ok):
             return False
         if not ok:
-            return False
+            return False  # nothing has ever been delivered
         age = (now - ok).total_seconds()
-        if qd == 0 and not stats.get("last_error") and 0 <= age <= max_age_s:
-            return True
-        return False
+        if stats.get("last_error") or not (-CLOCK_SKEW_S <= age <= max_age_s):
+            return False  # last attempt failed, or the last success is stale
+        backlog = outbox.oldest_pending_age(self.db, dest_id, now=now.timestamp())
+        # Events in flight are normal; only an old undelivered backlog means forwarding is not keeping up.
+        return backlog is None or backlog <= self.max_backlog_s
 
     def emit_audit(self, entry: dict) -> None:
         self._emit("audit", entry)
@@ -304,11 +316,15 @@ class SiemForwarder:
         stats = dict(dest.get("stats") or {})
         try:
             deliver_batch(cfg, lines)
-            outbox.mark_sent(self.db, row_ids)
             stats["sent"] = int(stats.get("sent", 0)) + len(lines)
             self.stats["sent"] += len(lines)
             stats["last_success_at"] = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
             stats["last_error"] = None
+            # Record the success before the rows leave the outbox: flush() returns once the queue is empty,
+            # and health must already reflect that delivery (otherwise a reader sees empty queue + no success).
+            config_store.update_stats(self.db, did, stats)
+            dest["stats"] = stats
+            outbox.mark_sent(self.db, row_ids)
         except Exception as e:  # noqa: BLE001
             for row in batch:
                 if row["id"] in row_ids:

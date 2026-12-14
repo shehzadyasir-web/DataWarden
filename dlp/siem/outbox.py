@@ -65,3 +65,22 @@ def depth(db, destination_id: str | None = None) -> int:
             "SELECT COUNT(*) AS n FROM siem_forward_outbox WHERE status IN ('pending','failed','sending')",
         )
     return int(rows[0]["n"]) if rows else 0
+
+
+def oldest_pending_age(db, destination_id: str | None = None, now: float | None = None) -> float | None:
+    """Age in seconds of the oldest undelivered outbox row (pending/failed/sending), or None when the queue is empty."""
+    now = time.time() if now is None else float(now)
+    if destination_id:
+        rows = db.execute(
+            "SELECT MIN(created_at) AS t FROM siem_forward_outbox WHERE destination_id = ? "
+            "AND status IN ('pending','failed','sending')",
+            (destination_id,),
+        )
+    else:
+        rows = db.execute(
+            "SELECT MIN(created_at) AS t FROM siem_forward_outbox WHERE status IN ('pending','failed','sending')",
+        )
+    t = rows[0]["t"] if rows else None
+    if t is None:
+        return None
+    return max(0.0, now - float(t))
