@@ -112,14 +112,18 @@ def rfc5424_structured(kind: str, payload: dict, *, hostname: str | None = None)
     return syslog_frame(msg, sev, app="dlp-siem", host=hostname)
 
 
+def _incident_view(raw: dict) -> dict:
+    """CEF/LEEF want the redacted notify view (data_types, host, ...). A stored incident carries the same facts
+    under summary.findings / summary.host; only a dict that already is that view is passed through."""
+    return raw if "data_types" in raw else incident_fields(raw)
+
+
 def format_payload(kind: str, raw: dict, fmt: str, *, hostname: str | None = None) -> str:
     fmt = (fmt or "json_ecs").lower()
     if fmt == "cef":
-        return cef_audit(raw) if kind == "audit" else cef_incident(
-            raw if raw.get("id") else incident_fields(raw))
+        return cef_audit(raw) if kind == "audit" else cef_incident(_incident_view(raw))
     if fmt == "leef":
-        return leef_audit(raw) if kind == "audit" else leef_incident(
-            raw if raw.get("id") else incident_fields(raw))
+        return leef_audit(raw) if kind == "audit" else leef_incident(_incident_view(raw))
     if fmt in ("json", "json_ecs"):
         return json.dumps(ecs_event(kind, raw, hostname=hostname), default=str)
     if fmt == "rfc5424_sd":
