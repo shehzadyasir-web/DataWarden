@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"regexp"
@@ -177,6 +178,7 @@ func (s *Server) handleIncidents(w http.ResponseWriter, r *http.Request) {
 	for rows.Next() {
 		var item map[string]any
 		if item, err = scanIncident(rows); err != nil {
+			log.Printf("mgmt: scan incident: %v", err)
 			http.Error(w, `{"error":"database"}`, http.StatusInternalServerError)
 			return
 		}
@@ -473,7 +475,8 @@ type scannable interface {
 func scanIncidentRow(row scannable) (map[string]any, error) {
 	var seq int64
 	var created, eventTs, channel, source, eventType, severity, userID, dest, status, outcome, rules, summary, notes, assignee, resolution sql.NullString
-	var hasPan, hasSad, offline, simulated int
+	// SQLite stores these flags as 0/1 integers, PostgreSQL as booleans; the driver hands back int64 or bool
+	var hasPan, hasSad, offline, simulated any
 	if err := row.Scan(&seq, &created, &eventTs, &channel, &source, &eventType, &severity, &userID, &dest, &status, &outcome,
 		&rules, &summary, &notes, &assignee, &resolution, &hasPan, &hasSad, &offline, &simulated); err != nil {
 		return nil, err
@@ -483,7 +486,7 @@ func scanIncidentRow(row scannable) (map[string]any, error) {
 		"channel": channel.String, "source": source.String, "event_type": eventType.String, "severity": severity.String,
 		"user": userID.String, "destination": dest.String, "status": status.String, "outcome": outcome.String,
 		"rules": parseJSONAny(rules.String), "summary": parseJSONAny(summary.String), "notes": parseJSONAny(notes.String),
-		"has_pan": hasPan != 0, "has_sad": hasSad != 0, "offline": offline != 0, "simulated": simulated != 0,
+		"has_pan": asBool(hasPan), "has_sad": asBool(hasSad), "offline": asBool(offline), "simulated": asBool(simulated),
 	}
 	if assignee.Valid {
 		item["assignee"] = assignee.String
