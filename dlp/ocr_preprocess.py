@@ -239,3 +239,29 @@ def _deskew_angle_for_data(data: bytes) -> float:
             best_var, best_angle = var, angle
         angle += 0.5
     return best_angle
+
+_PAN_RUN = None
+
+
+def repair_ocr_pan_spacing(text: str) -> str:
+    """Tesseract sometimes drops a space inside a card number ("4111 111111111111"). The card detector rejects
+    unusual digit groupings on purpose (IBAN / phone fragments), so such a number was missed. For OCR output only,
+    re-space a 13-19 digit run whose groups are not a standard card layout when the digits are a Luhn-valid number
+    with a known issuer prefix - the same bar the detector applies to correctly spaced numbers."""
+    import re
+    from . import detectors
+
+    global _PAN_RUN
+    if _PAN_RUN is None:
+        _PAN_RUN = re.compile(r"(?<![\d-])\d{1,7}(?: \d{1,12}){1,4}(?![\d-])")
+
+    def fix(m: "re.Match[str]") -> str:
+        groups = tuple(len(g) for g in m.group().split(" "))
+        digits = m.group().replace(" ", "")
+        if not 13 <= len(digits) <= 19 or groups in detectors._CC_GROUPINGS:
+            return m.group()
+        if not (detectors.card_brand(digits) and detectors.luhn_ok(digits) and len(set(digits)) > 1):
+            return m.group()
+        return " ".join(digits[i:i + 4] for i in range(0, len(digits), 4))
+
+    return _PAN_RUN.sub(fix, text)
