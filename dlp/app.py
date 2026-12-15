@@ -944,8 +944,8 @@ def create_app(database_url: str | None = None, users_file: str | Path | None = 
             return jsonify(error="environment bootstrap destinations cannot be deleted"), 400
         if not config_store.delete_destination(db, dest_id):
             return jsonify(error="not found"), 404
+        siem_fwd.reload()      # first: the audit entry below must not be queued to the destination just removed
         store.audit(p_name(), "siem.destination.delete", dest_id)
-        siem_fwd.reload()
         return jsonify(status="deleted")
 
     @app.post("/api/admin/siem/destinations/<dest_id>/test")

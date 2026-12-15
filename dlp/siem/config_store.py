@@ -127,7 +127,12 @@ def update_destination(db, dest_id: str, *, name: str | None = None, config: dic
 
 
 def delete_destination(db, dest_id: str) -> bool:
-    return db.execute_rowcount("DELETE FROM siem_destinations WHERE id = ?", (dest_id,)) > 0
+    deleted = db.execute_rowcount("DELETE FROM siem_destinations WHERE id = ?", (dest_id,)) > 0
+    if deleted:
+        # nothing will ever claim these rows again; left behind they inflate the global queue depth shown in the
+        # health API and PCI 10.3.3 evidence, and make flush() wait for its full timeout
+        db.execute("DELETE FROM siem_forward_outbox WHERE destination_id = ?", (dest_id,))
+    return deleted
 
 
 def update_stats(db, dest_id: str, stats: dict) -> None:
