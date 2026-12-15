@@ -228,7 +228,10 @@ def _pdf(data: bytes) -> Extracted:
 
 def _tesseract_once(data: bytes, psm: int) -> str:
     rc, out, _ = _run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(psm)], data)
-    return out.decode("utf-8", "replace") if rc == 0 else ""
+    if rc != 0:
+        return ""
+    from .ocr_preprocess import repair_ocr_pan_spacing
+    return repair_ocr_pan_spacing(out.decode("utf-8", "replace"))
 
 
 def _image(data: bytes) -> Extracted:
