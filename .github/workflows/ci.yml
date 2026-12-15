@@ -1,0 +1,288 @@
+# CI for the DLP solution. Runs on every push and pull request once the project is in a GitHub repository.
+# Jobs: server tests on SQLite + PostgreSQL, agent tests (Linux simulation + Windows), dependency audit and SBOM.
+# Code signing is deliberately not here yet (planned last); signed builds will add a release job.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One CI run per PR head branch (rapid pushes cancel the previous run).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: read   # gitleaks-action on pull_request needs PR commit list
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dlp
+          POSTGRES_PASSWORD: dlp-ci-pass      # throwaway CI database, not a secret
+          POSTGRES_DB: dlp_test
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dlp" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DLP_TEST_PG_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
+      DLP_ENV: development
+      DLP_DEV_MODE: "1"
+      DLP_LEGACY_CONSOLE: "1"
+      PYTHONFAULTHANDLER: "1"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: OCR / PDF tools
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng poppler-utils
+      - name: Install (pinned)
+        run: pip install -r requirements-lock.txt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Build React console
+        working-directory: console
+        run: npm ci && npm run build
+      - name: Verify committed console dist is fresh
+        run: |
+          git diff --exit-code dlp/web/dist || {
+            echo "dlp/web/dist is stale — run: (cd console && npm ci && npm run build) && commit dlp/web/dist"
+            git diff --stat dlp/web/dist
+            exit 1
+          }
+      - name: Playwright Chromium
+        # Branded google-chrome on the runner refuses --load-extension; extension tests need Chromium.
+        run: python -m playwright install chromium
+      - name: Tests (SQLite + PostgreSQL)
+        run: python -m pytest -q
+
+  production-readiness:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: dlp
+          POSTGRES_PASSWORD: dlp-ci-pass
+          POSTGRES_DB: dlp_test
+        ports: ["55432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U dlp" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DLP_TEST_PG_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/dlpd/go.mod
+      - name: OCR / PDF tools
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng poppler-utils
+      - name: Install
+        run: pip install -r requirements-lock.txt -r requirements-prod.txt -r requirements.txt
+      - name: Production readiness (gunicorn + mixed load)
+        env:
+          DLP_DATABASE_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/dlp_test
+          DLP_PG_ADMIN_URL: postgresql://dlp:dlp-ci-pass@127.0.0.1:55432/postgres
+          DLP_ENV: production
+          DLP_DEV_MODE: "0"
+          DLP_OCR: "1"
+          DLP_CI_PG_RESTART_CMD: >-
+            docker ps -q --filter ancestor=postgres:16 --filter publish=55432 | head -1 | xargs -r docker restart
+        run: bash scripts/production_readiness_ci.sh
+      - name: Round 5 regression tests
+        run: python -m pytest tests/test_round5_gaps.py -q
+
+  dlpd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: services/dlpd/go.mod
+      - working-directory: services/dlpd
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go test ./...
+      - name: ICAP Squid REQMOD parity matrix
+        run: |
+          sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq squid
+          pip install -r requirements-lock.txt
+          export DLP_ICAP_SQUID_E2E=1
+          export DLP_ICAP_E2E_POLICY="$PWD/policies/default.yaml"
+          bash scripts/icap-squid-e2e.sh | tee /tmp/icap-squid-matrix.log
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Flask↔Go contract parity
+        env:
+          RUN_DLPD_PARITY: "1"
+        run: |
+          pip install -r requirements-lock.txt
+          python -m pytest tests/test_dlpd_contract_parity.py -q
+
+  agent-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: OCR tools (endpoint agent item h)
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng poppler-utils
+      - name: Measure agent OCR (Linux)
+        working-directory: agent
+        env:
+          DLPAGENT_OCR: "1"
+        run: bash ../scripts/measure_agent_ocr.sh
+      - working-directory: agent
+        run: |
+          test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+          go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=386 go vet ./...
+          DLPAGENT_OCR=1 go test ./...
+
+  agent-linux-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: Build Linux agent binary
+        working-directory: agent/linux
+        run: |
+          chmod +x build-linux.sh
+          VERSION=ci-${{ github.run_number }} ./build-linux.sh
+      - name: Go tests (GOOS=linux)
+        working-directory: agent
+        run: GOOS=linux GOARCH=amd64 go test ./...
+      - name: udev parser tests
+        working-directory: agent/linux
+        run: go test ./...
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-linux
+          path: agent/dist/dlp-agent-linux
+
+  agent-darwin-build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: Cross-compile macOS agents
+        working-directory: agent/darwin
+        run: |
+          chmod +x build-darwin.sh
+          VERSION=ci-${{ github.run_number }} ./build-darwin.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-darwin
+          path: |
+            agent/dist/dlp-agent-darwin-amd64
+            agent/dist/dlp-agent-darwin-arm64
+
+  agent-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: Go tests on real Windows APIs
+        working-directory: agent
+        run: go test ./...
+      - name: Build agent (unsigned until the signing step is added)
+        working-directory: agent
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = '0'
+          foreach ($a in @(@('amd64','x64'), @('386','x86'), @('arm64','arm64'))) {
+            $env:GOARCH = $a[0]
+            go build -trimpath -ldflags "-s -w -X main.Version=ci-${{ github.run_number }}" -o "dist/dlp-agent-$($a[1]).exe" .
+          }
+      - name: WiX MSI (unsigned when no signing secret)
+        working-directory: deploy/agent/msi
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\dlp-msi-stage"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\agent\dist\dlp-agent-x64.exe" $stage
+          if (Test-Path "$env:GITHUB_WORKSPACE\agent\dist\SHA256SUMS") {
+            Copy-Item "$env:GITHUB_WORKSPACE\agent\dist\SHA256SUMS" $stage
+          } else { "# unsigned ci build" | Set-Content $stage\SHA256SUMS }
+          Copy-Item "$env:GITHUB_WORKSPACE\deploy\agent\Install-DLPAgent.ps1" $stage
+          dotnet tool install --global wix --version 5.0.2
+          $env:Path += ";$env:USERPROFILE\.dotnet\tools"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          wix build Product.wxs -d "AgentSource=$stage" -o out/DLP-Agent.msi
+      - name: Authenticode sign MSI (optional)
+        shell: pwsh
+        working-directory: deploy/agent/msi/out
+        env:
+          CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+          CODESIGN_PASSWORD: ${{ secrets.CODESIGN_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrEmpty($env:CODESIGN_PFX_BASE64) -or [string]::IsNullOrEmpty($env:CODESIGN_PASSWORD)) {
+            Write-Host "skip Authenticode: signing secrets not configured"
+            exit 0
+          }
+          $pfx = "$env:RUNNER_TEMP\codesign.pfx"
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:CODESIGN_PFX_BASE64))
+          signtool sign /f $pfx /p $env:CODESIGN_PASSWORD /fd SHA256 /d "DLP Agent" DLP-Agent.msi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-unsigned
+          path: |
+            agent/dist/*.exe
+            deploy/agent/msi/out/DLP-Agent.msi
+
+  secrets-scan:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_CONFIG: .gitleaks.toml
+
+  supply-chain:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: agent/go.mod
+      - name: Known vulnerabilities in Python dependencies
+        run: pip install pip-audit && pip-audit -r requirements-lock.txt
+      - name: Known vulnerabilities in the Go agent
+        working-directory: agent
+        run: go install golang.org/x/vuln/cmd/govulncheck@latest && govulncheck ./...
+      - name: SBOM (CycloneDX JSON)
+        run: pip install -r requirements-lock.txt && python scripts/make_sbom.py --out sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom.cdx.json
