@@ -124,7 +124,7 @@ PY
 # Steady load (~2 min); fail CI if error rate > 1%
 set +e
 STEADY_JSON=$(python3 scripts/mixed_load_benchmark.py --base "http://${DLP_HOST}:${DLP_PORT}" \
-  --dlpd http://127.0.0.1:8081 --duration 120 --workers 16 2>&1 | tee /tmp/mixed-load-steady.log | rg 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //')
+  --dlpd http://127.0.0.1:8081 --duration 120 --workers 16 2>&1 | tee /tmp/mixed-load-steady.log | grep 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //')
 STEADY_RC=$?
 set -e
 
@@ -161,13 +161,13 @@ wait "$LOAD_BG_PID" 2>/dev/null || true
 
 # Brief load sample during worker recycle + DB restart
 OUTAGE_JSON=$(python3 scripts/mixed_load_benchmark.py --base "http://${DLP_HOST}:${DLP_PORT}" \
-  --dlpd http://127.0.0.1:8081 --duration 25 --workers 12 2>&1 | tee /tmp/mixed-load-outage.log | rg 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //' || echo '{}')
+  --dlpd http://127.0.0.1:8081 --duration 25 --workers 12 2>&1 | tee /tmp/mixed-load-outage.log | grep 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //' || echo '{}')
 FAIL_END=$(date +%s.%N)
 RECOVERY_MS=$(python3 -c "print(round((${FAIL_END}-${FAIL_START})*1000))")
 
 # Recovery steady sample
 RECOV_JSON=$(python3 scripts/mixed_load_benchmark.py --base "http://${DLP_HOST}:${DLP_PORT}" \
-  --dlpd http://127.0.0.1:8081 --duration 30 --workers 12 2>&1 | tee /tmp/mixed-load-recovery.log | rg 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //')
+  --dlpd http://127.0.0.1:8081 --duration 30 --workers 12 2>&1 | tee /tmp/mixed-load-recovery.log | grep 'MIXED_LOAD_METRICS' | tail -1 | sed 's/.*MIXED_LOAD_METRICS //')
 
 python3 scripts/write_performance_md.py \
   --steady "$STEADY_JSON" --outage "$OUTAGE_JSON" --recovery "$RECOV_JSON" \
